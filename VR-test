@@ -1,0 +1,249 @@
+#!/bin/bash
+
+#==============================================================================
+# Von Restorff Test Script
+#
+# This script administers a cognitive test based on the Von Restorff effect.
+# It presents 30 trials of 10 characters each. 15 trials are "control"
+# (all characters in default color) and 15 are "isolate" (the 6th
+# character is red). The trial order is randomized.
+# At the end, it scores the user's recall and outputs the results into a
+# single CSV file named scores.csv.
+#==============================================================================
+
+# --- Configuration ---
+readonly NUM_ISOLATE=1
+readonly NUM_CONTROL=1
+readonly NUM_TRIALS=$((NUM_ISOLATE + NUM_CONTROL)) # Total trials is the sum of isolate and control
+readonly CHARS_PER_TRIAL=10
+readonly ISOLATE_POSITION=6
+
+# --- ANSI Color Codes ---
+readonly RED='\033[0;31m'
+readonly NC='\033[0m' # No Color
+
+# --- Data Storage ---
+# We use associative arrays to simulate 2D arrays.
+# The key is in the format "row,col".
+declare -A truevals
+declare -A pvals
+declare -A scores
+
+# --- Character Pool (b-z, excluding i) ---
+readonly CHARS=(b c d e f g h j k l m n o p q r s t u v w x y z)
+
+# --- FUNCTIONS ---
+
+# Clears the screen and displays text in the middle.
+# Arguments:
+#   $1: The text to display.
+#   $2: (Optional) The ANSI color code to use for the text.
+function display_centered() {
+    clear
+    local text="$1"
+    local color="${2:-$NC}" # Default to No Color if not provided
+
+    # Get terminal dimensions
+    local rows=$(tput lines)
+    local cols=$(tput cols)
+
+    # Calculate center position
+    local row_pos=$((rows / 2))
+    local col_pos=$(((cols - ${#text}) / 2))
+
+    # Move cursor to position and print the colored text
+    tput cup "$row_pos" "$col_pos"
+    echo -e "${color}${text}${NC}"
+}
+
+# Runs a single trial of the test.
+# Arguments:
+#   $1: The current trial number (0-29).
+#   $2: The trial type ('i' for isolate, 'c' for control).
+function run_trial() {
+    local currenttrialnum=$1
+    local trial_type=$2
+    # --- Local variable declarations to prevent scope issues ---
+    local numeric_trial_type
+    local i
+    local trialsequence
+    local rand_char
+    local char_color
+    local user_input
+    local char_index
+    local error_message
+
+
+    echo "Preparing Trial $((currenttrialnum + 1)) of $NUM_TRIALS..."
+
+    # Set the numeric trial type: 1 for isolate, 0 for control.
+    numeric_trial_type=0
+    if [[ "$trial_type" == "i" ]]; then
+        numeric_trial_type=1
+    fi
+
+    # Store the trial type in the first column (index 0) of both arrays.
+    truevals["$currenttrialnum,0"]=$numeric_trial_type
+    pvals["$currenttrialnum,0"]=$numeric_trial_type
+
+
+    # --- Countdown ---
+    for i in {5..1}; do
+        display_centered "$i"
+        sleep 1
+    done
+
+    # --- Character Display Loop ---
+    for trialsequence in $(seq 1 $CHARS_PER_TRIAL); do
+        # Get a random character from the pool
+        rand_char=${CHARS[$((RANDOM % ${#CHARS[@]}))]}
+
+        # Record the character in the truevals array.
+        # Column index matches the sequence number (1-10).
+        truevals["$currenttrialnum,$trialsequence"]=$rand_char
+
+        char_color=$NC
+        # Check for the isolate condition: an isolate trial and the 6th character
+        if [[ "$trial_type" == "i" && "$trialsequence" -eq "$ISOLATE_POSITION" ]]; then
+            char_color=$RED
+        fi
+
+        # Display the character for 1 second
+        display_centered "$rand_char" "$char_color"
+        sleep 1
+
+        # Blank period
+        clear
+        sleep 0.2
+    done
+
+    # --- User Input Phase ---
+    user_input=""
+    error_message=""
+    while : ; do
+        clear
+        if [[ -n "$error_message" ]]; then
+            echo "$error_message"
+            echo "" # Add a blank line for spacing
+            error_message="" # Clear the message after displaying it
+        fi
+
+        echo "Trial $((currenttrialnum + 1)) complete. Please enter the 10 characters you saw, in order:"
+        echo "(Your previous attempt had ${#user_input} of $CHARS_PER_TRIAL characters)"
+        # The -e flag enables readline for easier editing.
+        # The -i "$user_input" pre-populates the input line with the previous attempt.
+        read -r -e -i "$user_input" user_input
+
+        if [[ ${#user_input} -eq $CHARS_PER_TRIAL ]]; then
+            break
+        else
+            # Set the error message for the next iteration of the loop.
+            error_message="You must enter exactly $CHARS_PER_TRIAL characters."
+        fi
+    done
+
+    # Store the user's input in the pvals array
+    for ((i=0; i<$CHARS_PER_TRIAL; i++)); do
+        # Column index is 1-10 for the entered characters
+        char_index=$((i + 1))
+        pvals["$currenttrialnum,$char_index"]="${user_input:$i:1}"
+    done
+
+    sleep 1 # Brief pause before the next trial
+}
+
+# Exports the contents of an associative array to a CSV file.
+# Arguments:
+#   $1: The name of the array (as a string).
+#   $2: The total number of rows to export.
+#   $3: The total number of columns to export (e.g., 11 for indices 0-10).
+#   $4: The desired output filename.
+function export_to_csv() {
+    local array_name=$1
+    local num_rows=$2
+    local num_cols=$3
+    local filename=$4
+
+    echo "Exporting data to $filename..."
+
+    # Create or clear the output file
+    > "$filename"
+
+    for ((row=0; row<num_rows; row++)); do
+        local line=""
+        for ((col=0; col<num_cols; col++)); do
+            # This technique reads the value from the associative array
+            # using a dynamically constructed key.
+            local key="$row,$col"
+            local value
+            # Use eval to correctly dereference the associative array element
+            # by constructing the full variable name and then assigning its value.
+            eval "value=\${${array_name}[\"$key\"]}"
+
+            line+="${value},"
+        done
+        # Remove the trailing comma from the line and append to the file
+        echo "${line%,}" >> "$filename"
+    done
+
+    echo "Export to $filename complete."
+}
+
+# --- MAIN SCRIPT EXECUTION ---
+
+# 1. Count existing participant files to determine the new participant number.
+#    This looks for files like 'p1.csv', 'p2.csv', etc. to avoid counting
+#    other unrelated CSV files in the same directory.
+participants=$(ls -1 p*.csv 2>/dev/null | wc -l)
+new_participant_num=$((participants + 1))
+output_filename="p${new_participant_num}.csv"
+
+# 2. Seed the random number generator for better unpredictability.
+RANDOM=$(date +%s%N)
+
+# 3. Create a randomized list of trial types.
+echo "Randomizing trial order..."
+# This command generates 15 'i's and 15 'c's, then shuffles them.
+trial_order=($(for i in $(seq 1 $NUM_ISOLATE); do echo "i"; done; for i in $(seq 1 $NUM_CONTROL); do echo "c"; done | shuf))
+echo "Trial order has been set. The test will now begin."
+sleep 2
+
+# 4. Run all trials in the randomized order.
+for ((i=0; i<$NUM_TRIALS; i++)); do
+    current_trial_type=${trial_order[$i]}
+    run_trial "$i" "$current_trial_type"
+done
+
+# 5. Score the results by comparing truevals and pvals.
+echo "Scoring results..."
+for ((row=0; row<$NUM_TRIALS; row++)); do
+    # First, copy the trial type (0 or 1) to the scores array.
+    scores["$row,0"]=${truevals["$row,0"]}
+
+    # Now, score the characters for this trial.
+    for ((col=1; col<=CHARS_PER_TRIAL; col++)); do
+        key="$row,$col"
+        true_char=""
+        pval_char=""
+        # Get the values from truevals and pvals for the current cell
+        eval "true_char=\${truevals[\"$key\"]}"
+        eval "pval_char=\${pvals[\"$key\"]}"
+
+        if [[ "$true_char" == "$pval_char" ]]; then
+            scores["$key"]=1
+        else
+            scores["$key"]=0
+        fi
+    done
+done
+echo "Scoring complete."
+
+# 6. Export the scored data to a CSV file.
+# The array is treated as <num_trials>x11 (rows 0-..., cols 0-10).
+export_to_csv "scores" "$NUM_TRIALS" 11 "$output_filename"
+
+clear
+echo "Von Restorff test complete."
+echo "Data has been saved to $output_filename in the current directory."
+
+
